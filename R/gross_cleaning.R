@@ -88,11 +88,16 @@
 #'     \code{n_missing}, and \code{pct_missing}.}
 #'   \item{covariate_pair_outliers}{Data frame of subjects flagged by
 #'     bivariate covariate checks, or \code{NULL} if none detected / not
-#'     requested.  Columns: ID, Y_COL, X_COL, Y_VALUE, X_VALUE, PREDICTED,
-#'     RESIDUAL, LOWER_BOUND, UPPER_BOUND.}
-#'   \item{covariate_pair_scatter}{Data frame of per-subject loess-fitted
-#'     values for each pair, used for scatter plots.  \code{NULL} when no
-#'     pairs are specified.}
+#'     requested.  Columns: ID, Y_COL, X_COL, Y_VALUE, X_VALUE, X_LEVEL,
+#'     PREDICTED, RESIDUAL, LOWER_BOUND, UPPER_BOUND, PAIR_TYPE.
+#'     X_VALUE is numeric (continuous pairs) or \code{NA} (grouped pairs);
+#'     X_LEVEL is the categorical group label (grouped) or \code{NA}
+#'     (continuous).  LOWER_BOUND and UPPER_BOUND are on the residual
+#'     scale for both pair types.}
+#'   \item{covariate_pair_scatter}{Data frame of per-subject fitted values
+#'     for each pair, used for scatter plots.  For continuous pairs,
+#'     PREDICTED holds the loess-fitted value; for grouped pairs it holds
+#'     the group mean.  \code{NULL} when no pairs are specified.}
 #'   \item{n_subjects}{Number of unique subjects.}
 #'   \item{n_observations}{Number of observation rows (EVID==0, MDV==0).}
 #' }
@@ -459,9 +464,9 @@ plot.irxclean_quality <- function(x, ...) {
 
       if (pair_type == "grouped") {
         # Categorical x continuous: boxplot + jitter
-        pair_data$X_FACTOR <- factor(pair_data$X_VALUE)
-        scat_normal$X_FACTOR  <- factor(scat_normal$X_VALUE)
-        scat_outlier$X_FACTOR <- factor(scat_outlier$X_VALUE)
+        pair_data$X_FACTOR <- factor(pair_data$X_LEVEL)
+        scat_normal$X_FACTOR  <- factor(scat_normal$X_LEVEL)
+        scat_outlier$X_FACTOR <- factor(scat_outlier$X_LEVEL)
 
         p_pair <- ggplot2::ggplot(
           pair_data,
@@ -496,7 +501,8 @@ plot.irxclean_quality <- function(x, ...) {
           ) +
           .clean_theme()
       } else {
-        # Continuous x continuous: scatter + loess
+        # Continuous x continuous: scatter + stored loess line
+        fit_line <- pair_data[order(pair_data$X_VALUE), ]
         p_pair <- ggplot2::ggplot(
           pair_data,
           ggplot2::aes(x = .data$X_VALUE, y = .data$Y_VALUE)
@@ -507,13 +513,11 @@ plot.irxclean_quality <- function(x, ...) {
             alpha  = 0.4,
             size   = 1.5
           ) +
-          ggplot2::stat_smooth(
-            method = "loess",
-            formula = y ~ x,
-            colour = "#00769E",
-            fill   = "#00769E",
-            alpha  = 0.15,
-            se     = TRUE
+          ggplot2::geom_line(
+            data    = fit_line,
+            ggplot2::aes(y = .data$PREDICTED),
+            colour  = "#00769E",
+            linewidth = 0.8
           ) +
           ggplot2::geom_point(
             data   = scat_outlier,
@@ -523,7 +527,7 @@ plot.irxclean_quality <- function(x, ...) {
           ggplot2::labs(
             title    = paste("Covariate pair:", pair_label),
             subtitle = sprintf(
-              "IQR multiplier = %.1f  |  loess residual flagging  |  red = outlier",
+              "IQR multiplier = %.1f  |  loess residual flagging (bidirectional)  |  red = outlier",
               x$iqr_multiplier
             ),
             x = x_col,
@@ -869,11 +873,22 @@ plot.irxclean_quality <- function(x, ...) {
 
   cat_cols <- if (!is.null(categorical_cols)) categorical_cols else character(0L)
 
-  # One row per subject
+  # One row per subject, using first non-missing value per column
   all_cov_cols <- unique(unlist(covariate_pairs))
   present_cols <- intersect(all_cov_cols, names(data))
   keep_cols <- unique(c(id_col, present_cols))
-  subj_data <- data[!duplicated(data[[id_col]]), keep_cols, drop = FALSE]
+  first_idx <- !duplicated(data[[id_col]])
+  subj_data <- data[first_idx, keep_cols, drop = FALSE]
+  for (col in setdiff(keep_cols, id_col)) {
+    na_ids <- subj_data[[id_col]][is.na(subj_data[[col]])]
+    for (id in na_ids) {
+      vals <- data[[col]][data[[id_col]] == id]
+      non_na <- vals[!is.na(vals)]
+      if (length(non_na) > 0L) {
+        subj_data[[col]][subj_data[[id_col]] == id] <- non_na[1L]
+      }
+    }
+  }
 
   flagged_all  <- list()
   scatter_all  <- list()
@@ -950,18 +965,19 @@ plot.irxclean_quality <- function(x, ...) {
                             iqr_mult, loess_span, min_subjects_pair) {
   # Subset to complete cases for this pair
   cc <- stats::complete.cases(subj_data[[y_col]], subj_data[[x_col]])
-  sd <- subj_data[cc, , drop = FALSE]
+  pair_df <- subj_data[cc, , drop = FALSE]
 
-  if (nrow(sd) < min_subjects_pair) {
+  if (nrow(pair_df) < min_subjects_pair) {
     warning(
-      "Only ", nrow(sd), " subjects with complete data for pair ",
+      "Only ", nrow(pair_df), " subjects with complete data for pair ",
       pair_label, " (need ", min_subjects_pair, ") -- skipping."
     )
     return(NULL)
   }
 
-  # Loess needs spread in predictor
-  n_unique_x <- length(unique(sd[[x_col]]))
+  # Loess needs spread in both directions for bidirectional check
+  n_unique_x <- length(unique(pair_df[[x_col]]))
+  n_unique_y <- length(unique(pair_df[[y_col]]))
   if (n_unique_x < 4L) {
     warning(
       "Fewer than 4 unique X values for pair ", pair_label, " -- skipping."
@@ -969,11 +985,11 @@ plot.irxclean_quality <- function(x, ...) {
     return(NULL)
   }
 
-  # Fit robust loess
-  fit <- tryCatch(
+  # Fit robust loess: primary direction (Y ~ X)
+  fit_yx <- tryCatch(
     stats::loess(
       stats::as.formula(paste0("`", y_col, "` ~ `", x_col, "`")),
-      data   = sd,
+      data   = pair_df,
       span   = loess_span,
       family = "symmetric"
     ),
@@ -982,49 +998,78 @@ plot.irxclean_quality <- function(x, ...) {
       NULL
     }
   )
-  if (is.null(fit)) return(NULL)
+  if (is.null(fit_yx)) return(NULL)
 
-  predicted <- stats::predict(fit, sd)
-  residuals <- sd[[y_col]] - predicted
+  predicted <- stats::predict(fit_yx, pair_df)
+  residuals <- pair_df[[y_col]] - predicted
 
-  # IQR-based bounds on residuals
+  # IQR-based bounds on residuals (primary direction)
   q1  <- stats::quantile(residuals, 0.25, na.rm = TRUE)
   q3  <- stats::quantile(residuals, 0.75, na.rm = TRUE)
   iqr <- q3 - q1
   lo  <- q1 - iqr_mult * iqr
   hi  <- q3 + iqr_mult * iqr
 
-  outlier <- !is.na(residuals) & (residuals < lo | residuals > hi)
+  outlier_yx <- !is.na(residuals) & (residuals < lo | residuals > hi)
 
-  # Build scatter data for all subjects in this pair
+  # Fit reverse direction (X ~ Y) so direction of "all" pairs doesn't matter
+  outlier_xy <- rep(FALSE, nrow(pair_df))
+  if (n_unique_y >= 4L) {
+    fit_xy <- tryCatch(
+      stats::loess(
+        stats::as.formula(paste0("`", x_col, "` ~ `", y_col, "`")),
+        data   = pair_df,
+        span   = loess_span,
+        family = "symmetric"
+      ),
+      error = function(e) NULL
+    )
+    if (!is.null(fit_xy)) {
+      pred_xy <- stats::predict(fit_xy, pair_df)
+      resid_xy <- pair_df[[x_col]] - pred_xy
+      q1r  <- stats::quantile(resid_xy, 0.25, na.rm = TRUE)
+      q3r  <- stats::quantile(resid_xy, 0.75, na.rm = TRUE)
+      iqr_r <- q3r - q1r
+      lo_r  <- q1r - iqr_mult * iqr_r
+      hi_r  <- q3r + iqr_mult * iqr_r
+      outlier_xy <- !is.na(resid_xy) & (resid_xy < lo_r | resid_xy > hi_r)
+    }
+  }
+
+  # Flag as outlier if detected in either direction
+  outlier <- outlier_yx | outlier_xy
+
+  # Build scatter data (primary direction values used for plotting)
   scatter <- data.frame(
-    ID        = sd[[id_col]],
+    ID        = pair_df[[id_col]],
     Y_COL     = y_col,
     X_COL     = x_col,
-    Y_VALUE   = sd[[y_col]],
-    X_VALUE   = sd[[x_col]],
+    Y_VALUE   = pair_df[[y_col]],
+    X_VALUE   = pair_df[[x_col]],
     PREDICTED = predicted,
     RESIDUAL  = residuals,
     OUTLIER   = outlier,
     PAIR_TYPE = "continuous",
+    X_LEVEL   = NA_character_,
     stringsAsFactors = FALSE
   )
   names(scatter)[1L] <- id_col
 
-  # Build flagged data
+  # Build flagged data (primary direction values)
   flagged <- NULL
   if (any(outlier)) {
     flagged <- data.frame(
-      ID          = sd[[id_col]][outlier],
+      ID          = pair_df[[id_col]][outlier],
       Y_COL       = y_col,
       X_COL       = x_col,
-      Y_VALUE     = sd[[y_col]][outlier],
-      X_VALUE     = sd[[x_col]][outlier],
+      Y_VALUE     = pair_df[[y_col]][outlier],
+      X_VALUE     = pair_df[[x_col]][outlier],
       PREDICTED   = predicted[outlier],
       RESIDUAL    = residuals[outlier],
       LOWER_BOUND = as.numeric(lo),
       UPPER_BOUND = as.numeric(hi),
       PAIR_TYPE   = "continuous",
+      X_LEVEL     = NA_character_,
       stringsAsFactors = FALSE
     )
     names(flagged)[1L] <- id_col
@@ -1039,54 +1084,65 @@ plot.irxclean_quality <- function(x, ...) {
                                pair_label, iqr_mult, min_subjects_pair) {
   # Subset to complete cases
   cc <- stats::complete.cases(subj_data[[cont_col]], subj_data[[cat_col]])
-  sd <- subj_data[cc, , drop = FALSE]
+  pair_df <- subj_data[cc, , drop = FALSE]
 
-  if (nrow(sd) < min_subjects_pair) {
+  if (nrow(pair_df) < min_subjects_pair) {
     warning(
-      "Only ", nrow(sd), " subjects with complete data for pair ",
+      "Only ", nrow(pair_df), " subjects with complete data for pair ",
       pair_label, " (need ", min_subjects_pair, ") -- skipping."
     )
     return(NULL)
   }
 
-  groups     <- unique(sd[[cat_col]])
+  groups     <- unique(pair_df[[cat_col]])
   flagged_l  <- list()
 
   # Group means serve as "predicted" for scatter data
   group_means <- stats::setNames(
-    vapply(groups, function(g) mean(sd[[cont_col]][sd[[cat_col]] == g], na.rm = TRUE), numeric(1L)),
+    vapply(groups, function(g) mean(pair_df[[cont_col]][pair_df[[cat_col]] == g], na.rm = TRUE), numeric(1L)),
     as.character(groups)
   )
 
-  predicted <- group_means[as.character(sd[[cat_col]])]
-  residuals <- sd[[cont_col]] - predicted
-  outlier   <- rep(FALSE, nrow(sd))
+  predicted <- group_means[as.character(pair_df[[cat_col]])]
+  residuals <- pair_df[[cont_col]] - predicted
+  outlier   <- rep(FALSE, nrow(pair_df))
 
   for (g in groups) {
-    idx  <- sd[[cat_col]] == g
-    vals <- sd[[cont_col]][idx]
-    if (sum(!is.na(vals)) < 3L) next  # too few in group
+    idx  <- pair_df[[cat_col]] == g
+    vals <- pair_df[[cont_col]][idx]
+    n_complete <- sum(!is.na(vals))
+    if (n_complete < 8L) {
+      if (n_complete > 0L) {
+        warning(
+          "Only ", n_complete, " subjects in group '", g, "' for pair ",
+          pair_label, " (need 8) -- skipping group."
+        )
+      }
+      next
+    }
 
-    q1  <- stats::quantile(vals, 0.25, na.rm = TRUE)
-    q3  <- stats::quantile(vals, 0.75, na.rm = TRUE)
+    # Compute IQR bounds on residuals (consistent with continuous pairs)
+    grp_resid <- vals - group_means[as.character(g)]
+    q1  <- stats::quantile(grp_resid, 0.25, na.rm = TRUE)
+    q3  <- stats::quantile(grp_resid, 0.75, na.rm = TRUE)
     iqr <- q3 - q1
     lo  <- q1 - iqr_mult * iqr
     hi  <- q3 + iqr_mult * iqr
-    if (all(vals >= 0, na.rm = TRUE)) lo <- max(lo, 0)
 
-    is_outlier <- !is.na(vals) & (vals < lo | vals > hi)
+    is_outlier <- !is.na(grp_resid) & (grp_resid < lo | grp_resid > hi)
     outlier[idx] <- is_outlier
 
     if (any(is_outlier)) {
-      out_sd <- sd[idx, ][is_outlier, , drop = FALSE]
+      out_df <- pair_df[idx, ][is_outlier, , drop = FALSE]
       flagged_l[[paste0(pair_label, "_", g)]] <- data.frame(
-        ID          = out_sd[[id_col]],
+        ID          = out_df[[id_col]],
         Y_COL       = cont_col,
         X_COL       = cat_col,
-        Y_VALUE     = out_sd[[cont_col]],
-        X_VALUE     = out_sd[[cat_col]],
+        Y_VALUE     = out_df[[cont_col]],
+        X_VALUE     = NA_real_,
+        X_LEVEL     = as.character(out_df[[cat_col]]),
         PREDICTED   = group_means[as.character(g)],
-        RESIDUAL    = out_sd[[cont_col]] - group_means[as.character(g)],
+        RESIDUAL    = out_df[[cont_col]] - group_means[as.character(g)],
         LOWER_BOUND = as.numeric(lo),
         UPPER_BOUND = as.numeric(hi),
         PAIR_TYPE   = "grouped",
@@ -1097,11 +1153,12 @@ plot.irxclean_quality <- function(x, ...) {
   }
 
   scatter <- data.frame(
-    ID        = sd[[id_col]],
+    ID        = pair_df[[id_col]],
     Y_COL     = cont_col,
     X_COL     = cat_col,
-    Y_VALUE   = sd[[cont_col]],
-    X_VALUE   = sd[[cat_col]],
+    Y_VALUE   = pair_df[[cont_col]],
+    X_VALUE   = NA_real_,
+    X_LEVEL   = as.character(pair_df[[cat_col]]),
     PREDICTED = as.numeric(predicted),
     RESIDUAL  = residuals,
     OUTLIER   = outlier,

@@ -103,11 +103,16 @@ An object of class \code{irxclean_quality} (a named list) with
     \code{n_missing}, and \code{pct_missing}.}
   \item{covariate_pair_outliers}{Data frame of subjects flagged by
     bivariate covariate checks, or \code{NULL} if none detected / not
-    requested.  Columns: ID, Y_COL, X_COL, Y_VALUE, X_VALUE, PREDICTED,
-    RESIDUAL, LOWER_BOUND, UPPER_BOUND.}
-  \item{covariate_pair_scatter}{Data frame of per-subject loess-fitted
-    values for each pair, used for scatter plots.  \code{NULL} when no
-    pairs are specified.}
+    requested.  Columns: ID, Y_COL, X_COL, Y_VALUE, X_VALUE, X_LEVEL,
+    PREDICTED, RESIDUAL, LOWER_BOUND, UPPER_BOUND, PAIR_TYPE.
+    X_VALUE is numeric (continuous pairs) or \code{NA} (grouped pairs);
+    X_LEVEL is the categorical group label (grouped) or \code{NA}
+    (continuous).  LOWER_BOUND and UPPER_BOUND are on the residual
+    scale for both pair types.}
+  \item{covariate_pair_scatter}{Data frame of per-subject fitted values
+    for each pair, used for scatter plots.  For continuous pairs,
+    PREDICTED holds the loess-fitted value; for grouped pairs it holds
+    the group mean.  \code{NULL} when no pairs are specified.}
   \item{n_subjects}{Number of unique subjects.}
   \item{n_observations}{Number of observation rows (EVID==0, MDV==0).}
 }
