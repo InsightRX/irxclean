@@ -186,15 +186,23 @@ assess_data_quality <- function(
         "covariate_cols and categorical_cols."
       )
     }
-    # Generate all 2-combinations, then drop categorical x categorical
+    # Generate all 2-combinations, then drop categorical x categorical.
+    # For continuous x continuous pairs, emit both orderings (Y~X and X~Y)
+    # so outliers are detected regardless of regression direction.
     combos <- utils::combn(all_cols, 2, simplify = FALSE)
-    combos <- Filter(function(p) {
-      !(p[1L] %in% cat_cols && p[2L] %in% cat_cols)
-    }, combos)
-    if (length(combos) == 0L) {
+    expanded <- list()
+    for (p in combos) {
+      if (p[1L] %in% cat_cols && p[2L] %in% cat_cols) next
+      expanded[[length(expanded) + 1L]] <- p
+      # Add reverse ordering for continuous x continuous
+      if (!(p[1L] %in% cat_cols) && !(p[2L] %in% cat_cols)) {
+        expanded[[length(expanded) + 1L]] <- c(p[2L], p[1L])
+      }
+    }
+    if (length(expanded) == 0L) {
       stop('covariate_pairs = "all" produced no valid pairs (need at least one continuous column).')
     }
-    covariate_pairs <- combos
+    covariate_pairs <- expanded
   }
 
   # -- Covariate pair (bivariate) outliers --------------------------------------
@@ -975,9 +983,8 @@ plot.irxclean_quality <- function(x, ...) {
     return(NULL)
   }
 
-  # Loess needs spread in both directions for bidirectional check
+  # Loess needs spread in predictor
   n_unique_x <- length(unique(pair_df[[x_col]]))
-  n_unique_y <- length(unique(pair_df[[y_col]]))
   if (n_unique_x < 4L) {
     warning(
       "Fewer than 4 unique X values for pair ", pair_label, " -- skipping."
@@ -985,8 +992,8 @@ plot.irxclean_quality <- function(x, ...) {
     return(NULL)
   }
 
-  # Fit robust loess: primary direction (Y ~ X)
-  fit_yx <- tryCatch(
+  # Fit robust loess (Y ~ X)
+  fit <- tryCatch(
     stats::loess(
       stats::as.formula(paste0("`", y_col, "` ~ `", x_col, "`")),
       data   = pair_df,
@@ -998,48 +1005,21 @@ plot.irxclean_quality <- function(x, ...) {
       NULL
     }
   )
-  if (is.null(fit_yx)) return(NULL)
+  if (is.null(fit)) return(NULL)
 
-  predicted <- stats::predict(fit_yx, pair_df)
+  predicted <- stats::predict(fit, pair_df)
   residuals <- pair_df[[y_col]] - predicted
 
-  # IQR-based bounds on residuals (primary direction)
+  # IQR-based bounds on residuals
   q1  <- stats::quantile(residuals, 0.25, na.rm = TRUE)
   q3  <- stats::quantile(residuals, 0.75, na.rm = TRUE)
   iqr <- q3 - q1
   lo  <- q1 - iqr_mult * iqr
   hi  <- q3 + iqr_mult * iqr
 
-  outlier_yx <- !is.na(residuals) & (residuals < lo | residuals > hi)
+  outlier <- !is.na(residuals) & (residuals < lo | residuals > hi)
 
-  # Fit reverse direction (X ~ Y) so direction of "all" pairs doesn't matter
-  outlier_xy <- rep(FALSE, nrow(pair_df))
-  if (n_unique_y >= 4L) {
-    fit_xy <- tryCatch(
-      stats::loess(
-        stats::as.formula(paste0("`", x_col, "` ~ `", y_col, "`")),
-        data   = pair_df,
-        span   = loess_span,
-        family = "symmetric"
-      ),
-      error = function(e) NULL
-    )
-    if (!is.null(fit_xy)) {
-      pred_xy <- stats::predict(fit_xy, pair_df)
-      resid_xy <- pair_df[[x_col]] - pred_xy
-      q1r  <- stats::quantile(resid_xy, 0.25, na.rm = TRUE)
-      q3r  <- stats::quantile(resid_xy, 0.75, na.rm = TRUE)
-      iqr_r <- q3r - q1r
-      lo_r  <- q1r - iqr_mult * iqr_r
-      hi_r  <- q3r + iqr_mult * iqr_r
-      outlier_xy <- !is.na(resid_xy) & (resid_xy < lo_r | resid_xy > hi_r)
-    }
-  }
-
-  # Flag as outlier if detected in either direction
-  outlier <- outlier_yx | outlier_xy
-
-  # Build scatter data (primary direction values used for plotting)
+  # Build scatter data for all subjects in this pair
   scatter <- data.frame(
     ID        = pair_df[[id_col]],
     Y_COL     = y_col,
@@ -1055,7 +1035,7 @@ plot.irxclean_quality <- function(x, ...) {
   )
   names(scatter)[1L] <- id_col
 
-  # Build flagged data (primary direction values)
+  # Build flagged data
   flagged <- NULL
   if (any(outlier)) {
     flagged <- data.frame(

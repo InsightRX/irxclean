@@ -341,7 +341,7 @@ test_that("print includes covariate pair line when pairs specified", {
   expect_output(print(qc), "Covariate pair outliers")
 })
 
-test_that("covariate_pairs = 'all' generates all pairwise combinations", {
+test_that("covariate_pairs = 'all' generates both orderings for continuous pairs", {
   dat <- minimal_pk_data(n_subjects = 20)
   qc <- assess_data_quality(
     dat,
@@ -349,18 +349,20 @@ test_that("covariate_pairs = 'all' generates all pairwise combinations", {
     covariate_pairs = "all",
     verbose = FALSE
   )
-  # combn(c("AGE","WT"), 2) gives 1 pair: c("AGE","WT")
-  expect_equal(length(qc$covariate_pairs), 1L)
+  # 2 continuous cols -> both orderings: c("AGE","WT") and c("WT","AGE")
+  expect_equal(length(qc$covariate_pairs), 2L)
   expect_equal(qc$covariate_pairs[[1]], c("AGE", "WT"))
-  # Scatter should exist for that pair
+  expect_equal(qc$covariate_pairs[[2]], c("WT", "AGE"))
+  # Scatter should exist for both directions
   expect_false(is.null(qc$covariate_pair_scatter))
-  expect_true(all(qc$covariate_pair_scatter$Y_COL == "AGE"))
-  expect_true(all(qc$covariate_pair_scatter$X_COL == "WT"))
+  pair_combos <- unique(paste(qc$covariate_pair_scatter$Y_COL,
+                              qc$covariate_pair_scatter$X_COL))
+  expect_equal(length(pair_combos), 2L)
   # X_VALUE should be numeric (no character coercion)
   expect_true(is.numeric(qc$covariate_pair_scatter$X_VALUE))
 })
 
-test_that("covariate_pairs = 'all' with 3 covariates gives 3 pairs", {
+test_that("covariate_pairs = 'all' with 3 covariates gives 6 pairs", {
   dat <- minimal_pk_data(n_subjects = 20)
   dat$HT <- rep(round(runif(20, 150, 190), 1), each = 6)
   qc <- assess_data_quality(
@@ -369,9 +371,8 @@ test_that("covariate_pairs = 'all' with 3 covariates gives 3 pairs", {
     covariate_pairs = "all",
     verbose = FALSE
   )
-  # combn(3, 2) = 3 pairs
-
-  expect_equal(length(qc$covariate_pairs), 3L)
+  # combn(3, 2) = 3 combos, each with both orderings = 6 pairs
+  expect_equal(length(qc$covariate_pairs), 6L)
 })
 
 test_that("covariate_pairs = 'all' errors with fewer than 2 covariate_cols", {
@@ -476,9 +477,12 @@ test_that("covariate_pairs = 'all' includes cross-type pairs", {
     covariate_pairs = "all",
     verbose = FALSE
   )
-  # 3 columns -> combn(3,2) = 3 pairs, minus cat x cat = 0
-  # AGE~WT (cont x cont), AGE~SEX (cont x cat), WT~SEX (cont x cat)
-  expect_equal(length(qc$covariate_pairs), 3L)
+  # 3 columns -> combn(3,2) = 3 combos:
+  #   AGE~WT (cont x cont) -> both orderings = 2 pairs
+  #   AGE~SEX (cont x cat) -> 1 pair (no reverse for mixed)
+  #   WT~SEX (cont x cat) -> 1 pair
+  # Total = 4
+  expect_equal(length(qc$covariate_pairs), 4L)
   types <- unique(qc$covariate_pair_scatter$PAIR_TYPE)
   expect_true("continuous" %in% types)
   expect_true("grouped" %in% types)
@@ -537,7 +541,7 @@ test_that("plot with grouped pair generates boxplot ggplot", {
 # Review fix regression tests
 # =============================================================================
 
-test_that("'all' detects outlier regardless of column order (bidirectional)", {
+test_that("'all' detects outlier regardless of column order (both orderings)", {
   set.seed(1)
   n <- 60
   ages <- round(runif(n, 2, 18))
@@ -553,8 +557,8 @@ test_that("'all' detects outlier regardless of column order (bidirectional)", {
     WT   = rep(wts, each = 2),
     stringsAsFactors = FALSE
   )
-  # "all" with AGE first: combn gives c("AGE","WT") -> primary fit AGE ~ WT
-  # Bidirectional check should still flag subject 5
+  # "all" generates both c("AGE","WT") and c("WT","AGE").
+  # AGE~WT alone may miss subject 5, but WT~AGE catches it.
   qc <- assess_data_quality(
     dat,
     covariate_cols  = c("AGE", "WT"),
@@ -564,6 +568,10 @@ test_that("'all' detects outlier regardless of column order (bidirectional)", {
   )
   expect_false(is.null(qc$covariate_pair_outliers))
   expect_true(5L %in% qc$covariate_pair_outliers$ID)
+  # Should have results from both directions
+  pair_dirs <- unique(paste(qc$covariate_pair_scatter$Y_COL,
+                            qc$covariate_pair_scatter$X_COL))
+  expect_equal(length(pair_dirs), 2L)
 })
 
 test_that("character categorical does not coerce X_VALUE to character", {
