@@ -54,6 +54,10 @@
 #'   \code{list(c("WT", "AGE"), c("HT", "AGE"))}.  Each pair is interpreted
 #'   as Y ~ X: a robust loess smooth of Y ~ X is fitted across subjects,
 #'   and those whose residual exceeds IQR-based bounds are flagged.
+#'   A robust Mahalanobis distance check is also applied to catch
+#'   high-leverage outliers that escape residual-based detection
+#'   (e.g. a 5-year-old with a 150 kg weight pulls the loess fit
+#'   toward itself, masking the residual).
 #'   Pairs that mix a continuous and a categorical column (as declared in
 #'   \code{categorical_cols}) use within-group IQR flagging instead.
 #'   The string \code{"all"} auto-generates all pairwise combinations
@@ -65,7 +69,8 @@
 #'   the first row where both columns are non-missing.
 #'   \code{NULL} (default) skips this check.
 #' @param pair_method Character.  Method for bivariate covariate checks.
-#'   Currently only \code{"loess"} (default) is implemented.
+#'   Currently only \code{"loess"} (default) is implemented, which
+#'   combines loess residual flagging with robust Mahalanobis distance.
 #'   \code{"reference"} is reserved for future CDC/WHO growth-chart checks
 #'   and raises an informative error.
 #' @param loess_span Numeric.  Span parameter for the loess smoother used in
@@ -1032,20 +1037,56 @@ plot.irxclean_quality <- function(x, ...) {
   iqr <- q3 - q1
 
   # Guard: when residual IQR is negligible (e.g. one column is an exact
-
   # transformation of the other), floating-point noise can produce false
-  # flags.  Skip flagging if IQR is below a data-relative threshold.
+  # flags.  Skip residual flagging if IQR is below a data-relative threshold.
   y_range <- diff(range(pair_df[[y_col]], na.rm = TRUE))
   iqr_floor <- max(y_range, 1) * .Machine$double.eps * 1000
   if (iqr < iqr_floor) {
-    outlier <- rep(FALSE, nrow(pair_df))
+    outlier_loess <- rep(FALSE, nrow(pair_df))
     lo <- -Inf
     hi <- Inf
   } else {
     lo  <- q1 - iqr_mult * iqr
     hi  <- q3 + iqr_mult * iqr
-    outlier <- !is.na(residuals) & (residuals < lo | residuals > hi)
+    outlier_loess <- !is.na(residuals) & (residuals < lo | residuals > hi)
   }
+
+  # Robust Mahalanobis distance check: catches high-leverage outliers that
+  # escape residual-based detection (e.g. a 5yo at 150 kg has extreme WT
+  # pulling the loess fit toward itself, yielding a near-zero residual in
+  # the AGE~WT direction).  Mahalanobis is symmetric -- no direction bias.
+  y_vals <- pair_df[[y_col]]
+  x_vals <- pair_df[[x_col]]
+  center <- c(stats::median(y_vals, na.rm = TRUE),
+              stats::median(x_vals, na.rm = TRUE))
+  mad_y <- stats::mad(y_vals, na.rm = TRUE)
+  mad_x <- stats::mad(x_vals, na.rm = TRUE)
+  outlier_maha <- rep(FALSE, nrow(pair_df))
+  if (mad_y > 0 && mad_x > 0) {
+    rob_cor <- stats::cor(y_vals, x_vals, use = "complete.obs", method = "spearman")
+    cov_mat <- matrix(
+      c(mad_y^2, rob_cor * mad_y * mad_x,
+        rob_cor * mad_y * mad_x, mad_x^2),
+      nrow = 2L
+    )
+    maha <- NULL
+    if (det(cov_mat) > .Machine$double.eps * 100) {
+      maha <- tryCatch(
+        stats::mahalanobis(cbind(y_vals, x_vals), center, cov_mat),
+        error = function(e) NULL
+      )
+    }
+    if (!is.null(maha)) {
+      maha_q1 <- stats::quantile(maha, 0.25, na.rm = TRUE)
+      maha_q3 <- stats::quantile(maha, 0.75, na.rm = TRUE)
+      maha_iqr <- maha_q3 - maha_q1
+      maha_hi  <- maha_q3 + iqr_mult * maha_iqr
+      outlier_maha <- !is.na(maha) & (maha > maha_hi)
+    }
+  }
+
+  # Flag if either loess residual OR Mahalanobis distance is extreme
+  outlier <- outlier_loess | outlier_maha
 
   # Build scatter data for all subjects in this pair
   scatter <- data.frame(

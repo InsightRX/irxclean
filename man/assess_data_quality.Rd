@@ -64,6 +64,10 @@ bivariate covariate pairs to check for outliers, e.g.
 \code{list(c("WT", "AGE"), c("HT", "AGE"))}.  Each pair is interpreted
 as Y ~ X: a robust loess smooth of Y ~ X is fitted across subjects,
 and those whose residual exceeds IQR-based bounds are flagged.
+A robust Mahalanobis distance check is also applied to catch
+high-leverage outliers that escape residual-based detection
+(e.g. a 5-year-old with a 150 kg weight pulls the loess fit
+toward itself, masking the residual).
 Pairs that mix a continuous and a categorical column (as declared in
 \code{categorical_cols}) use within-group IQR flagging instead.
 The string \code{"all"} auto-generates all pairwise combinations
@@ -76,7 +80,8 @@ the first row where both columns are non-missing.
 \code{NULL} (default) skips this check.}
 
 \item{pair_method}{Character.  Method for bivariate covariate checks.
-Currently only \code{"loess"} (default) is implemented.
+Currently only \code{"loess"} (default) is implemented, which
+combines loess residual flagging with robust Mahalanobis distance.
 \code{"reference"} is reserved for future CDC/WHO growth-chart checks
 and raises an informative error.}
 
