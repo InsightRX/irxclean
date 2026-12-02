@@ -51,15 +51,19 @@
 #'   the assay LOQ).  Set to your assay LLOQ.  Default `0` (no floor).
 #' @param covariate_pairs A list of length-2 character vectors specifying
 #'   bivariate covariate pairs to check for outliers, e.g.
-#'   \code{list(c("WT", "AGE"), c("HT", "AGE"))}.  For each pair, a robust
-#'   loess smooth of Y ~ X is fitted across subjects, and those whose
-#'   residual exceeds IQR-based bounds are flagged.  Pairs that mix a
-#'   continuous and a categorical column (as declared in
+#'   \code{list(c("WT", "AGE"), c("HT", "AGE"))}.  Each pair is interpreted
+#'   as Y ~ X: a robust loess smooth of Y ~ X is fitted across subjects,
+#'   and those whose residual exceeds IQR-based bounds are flagged.
+#'   Pairs that mix a continuous and a categorical column (as declared in
 #'   \code{categorical_cols}) use within-group IQR flagging instead.
 #'   The string \code{"all"} auto-generates all pairwise combinations
 #'   from \code{covariate_cols} and \code{categorical_cols} (excluding
-#'   categorical-by-categorical; requires at least 2 columns total with
-#'   at least one continuous).  \code{NULL} (default) skips this check.
+#'   categorical-by-categorical), with both Y ~ X and X ~ Y orderings
+#'   for continuous pairs so outliers are detected regardless of
+#'   regression direction.  Requires at least 2 columns total with at
+#'   least one continuous.  For each pair, one row per subject is used:
+#'   the first row where both columns are non-missing.
+#'   \code{NULL} (default) skips this check.
 #' @param pair_method Character.  Method for bivariate covariate checks.
 #'   Currently only \code{"loess"} (default) is implemented.
 #'   \code{"reference"} is reserved for future CDC/WHO growth-chart checks
@@ -472,9 +476,10 @@ plot.irxclean_quality <- function(x, ...) {
 
       if (pair_type == "grouped") {
         # Categorical x continuous: boxplot + jitter
-        pair_data$X_FACTOR <- factor(pair_data$X_LEVEL)
-        scat_normal$X_FACTOR  <- factor(scat_normal$X_LEVEL)
-        scat_outlier$X_FACTOR <- factor(scat_outlier$X_LEVEL)
+        # X_LEVEL is already a factor with correct level ordering
+        pair_data$X_FACTOR <- pair_data$X_LEVEL
+        scat_normal$X_FACTOR  <- scat_normal$X_LEVEL
+        scat_outlier$X_FACTOR <- scat_outlier$X_LEVEL
 
         p_pair <- ggplot2::ggplot(
           pair_data,
@@ -608,8 +613,21 @@ plot.irxclean_quality <- function(x, ...) {
 
 #' @keywords internal
 .flag_covariate_outliers <- function(data, id_col, covariate_cols, iqr_mult) {
-  # Reduce to one row per subject (covariates should be time-invariant)
-  subj_data <- data[!duplicated(data[[id_col]]), c(id_col, covariate_cols), drop = FALSE]
+  # Reduce to one row per subject.  Use the first non-missing value per
+  # column so that subjects with NA on the dose row (but values on obs
+  # rows) are not silently dropped.
+  keep_cols <- c(id_col, covariate_cols)
+  subj_data <- data[!duplicated(data[[id_col]]), keep_cols, drop = FALSE]
+  for (col in covariate_cols) {
+    na_ids <- subj_data[[id_col]][is.na(subj_data[[col]])]
+    for (id in na_ids) {
+      vals <- data[[col]][data[[id_col]] == id]
+      non_na <- vals[!is.na(vals)]
+      if (length(non_na) > 0L) {
+        subj_data[[col]][subj_data[[id_col]] == id] <- non_na[1L]
+      }
+    }
+  }
 
   flagged <- list()
   for (col in covariate_cols) {
@@ -881,23 +899,6 @@ plot.irxclean_quality <- function(x, ...) {
 
   cat_cols <- if (!is.null(categorical_cols)) categorical_cols else character(0L)
 
-  # One row per subject, using first non-missing value per column
-  all_cov_cols <- unique(unlist(covariate_pairs))
-  present_cols <- intersect(all_cov_cols, names(data))
-  keep_cols <- unique(c(id_col, present_cols))
-  first_idx <- !duplicated(data[[id_col]])
-  subj_data <- data[first_idx, keep_cols, drop = FALSE]
-  for (col in setdiff(keep_cols, id_col)) {
-    na_ids <- subj_data[[id_col]][is.na(subj_data[[col]])]
-    for (id in na_ids) {
-      vals <- data[[col]][data[[id_col]] == id]
-      non_na <- vals[!is.na(vals)]
-      if (length(non_na) > 0L) {
-        subj_data[[col]][subj_data[[id_col]] == id] <- non_na[1L]
-      }
-    }
-  }
-
   flagged_all  <- list()
   scatter_all  <- list()
 
@@ -916,6 +917,16 @@ plot.irxclean_quality <- function(x, ...) {
       )
       next
     }
+
+    # One row per subject: first row where BOTH columns are non-missing.
+    # Using per-pair complete rows (not per-column fill) ensures values
+    # come from the same record.
+    pair_cols <- unique(c(id_col, col_a, col_b))
+    pair_complete <- data[
+      stats::complete.cases(data[, c(col_a, col_b), drop = FALSE]),
+      pair_cols, drop = FALSE
+    ]
+    subj_data <- pair_complete[!duplicated(pair_complete[[id_col]]), , drop = FALSE]
 
     a_is_cat <- col_a %in% cat_cols
     b_is_cat <- col_b %in% cat_cols
@@ -983,11 +994,16 @@ plot.irxclean_quality <- function(x, ...) {
     return(NULL)
   }
 
-  # Loess needs spread in predictor
+  # Loess needs spread in both columns; check symmetrically so pair
+  # order does not determine whether the check runs
   n_unique_x <- length(unique(pair_df[[x_col]]))
-  if (n_unique_x < 4L) {
+  n_unique_y <- length(unique(pair_df[[y_col]]))
+  if (n_unique_x < 4L || n_unique_y < 4L) {
+    low_col <- if (n_unique_x < 4L) x_col else y_col
+    low_n   <- min(n_unique_x, n_unique_y)
     warning(
-      "Fewer than 4 unique X values for pair ", pair_label, " -- skipping."
+      "Fewer than 4 unique values in '", low_col, "' (", low_n,
+      ") for pair ", pair_label, " -- skipping."
     )
     return(NULL)
   }
@@ -1014,10 +1030,22 @@ plot.irxclean_quality <- function(x, ...) {
   q1  <- stats::quantile(residuals, 0.25, na.rm = TRUE)
   q3  <- stats::quantile(residuals, 0.75, na.rm = TRUE)
   iqr <- q3 - q1
-  lo  <- q1 - iqr_mult * iqr
-  hi  <- q3 + iqr_mult * iqr
 
-  outlier <- !is.na(residuals) & (residuals < lo | residuals > hi)
+  # Guard: when residual IQR is negligible (e.g. one column is an exact
+
+  # transformation of the other), floating-point noise can produce false
+  # flags.  Skip flagging if IQR is below a data-relative threshold.
+  y_range <- diff(range(pair_df[[y_col]], na.rm = TRUE))
+  iqr_floor <- max(y_range, 1) * .Machine$double.eps * 1000
+  if (iqr < iqr_floor) {
+    outlier <- rep(FALSE, nrow(pair_df))
+    lo <- -Inf
+    hi <- Inf
+  } else {
+    lo  <- q1 - iqr_mult * iqr
+    hi  <- q3 + iqr_mult * iqr
+    outlier <- !is.na(residuals) & (residuals < lo | residuals > hi)
+  }
 
   # Build scatter data for all subjects in this pair
   scatter <- data.frame(
@@ -1074,7 +1102,15 @@ plot.irxclean_quality <- function(x, ...) {
     return(NULL)
   }
 
-  groups     <- unique(pair_df[[cat_col]])
+  # Preserve original level order for factors; for other types, use
+  # unique() order (data order) so numeric codes sort naturally
+  raw_col <- pair_df[[cat_col]]
+  if (is.factor(raw_col)) {
+    group_levels <- levels(raw_col)[levels(raw_col) %in% as.character(unique(raw_col))]
+  } else {
+    group_levels <- as.character(sort(unique(raw_col)))
+  }
+  groups     <- unique(raw_col)
   flagged_l  <- list()
 
   # Group means serve as "predicted" for scatter data
@@ -1120,7 +1156,7 @@ plot.irxclean_quality <- function(x, ...) {
         X_COL       = cat_col,
         Y_VALUE     = out_df[[cont_col]],
         X_VALUE     = NA_real_,
-        X_LEVEL     = as.character(out_df[[cat_col]]),
+        X_LEVEL     = factor(as.character(out_df[[cat_col]]), levels = group_levels),
         PREDICTED   = group_means[as.character(g)],
         RESIDUAL    = out_df[[cont_col]] - group_means[as.character(g)],
         LOWER_BOUND = as.numeric(lo),
@@ -1138,7 +1174,7 @@ plot.irxclean_quality <- function(x, ...) {
     X_COL     = cat_col,
     Y_VALUE   = pair_df[[cont_col]],
     X_VALUE   = NA_real_,
-    X_LEVEL   = as.character(pair_df[[cat_col]]),
+    X_LEVEL   = factor(as.character(pair_df[[cat_col]]), levels = group_levels),
     PREDICTED = as.numeric(predicted),
     RESIDUAL  = residuals,
     OUTLIER   = outlier,

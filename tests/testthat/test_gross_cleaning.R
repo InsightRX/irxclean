@@ -179,16 +179,14 @@ test_that("covariate pair flags implausible WT~AGE combination", {
 test_that("covariate pair returns NULL when no outliers in tight data", {
   set.seed(99)
   n <- 30
-  ages <- seq(20, 49)
-  wts  <- 50 + ages - 20 + rnorm(n, 0, 1)  # tight linear + small noise
   dat <- data.frame(
     ID   = rep(seq_len(n), each = 2),
     TIME = rep(c(0, 1), n),
     DV   = rep(c(0, 50), n),
     EVID = rep(c(1L, 0L), n),
     MDV  = rep(c(1L, 0L), n),
-    AGE  = rep(ages, each = 2),
-    WT   = rep(round(wts, 1), each = 2),
+    AGE  = rep(seq(20, 49), each = 2),
+    WT   = rep(seq(50, 79), each = 2),
     stringsAsFactors = FALSE
   )
   qc <- assess_data_quality(
@@ -297,7 +295,7 @@ test_that("covariate_pairs rejects wrong-length elements", {
   )
 })
 
-test_that("plot with covariate pair panels generates ggplot", {
+test_that("plot with covariate pair panels uses stored PREDICTED for line", {
   set.seed(456)
   n <- 30
   ages <- runif(n, 1, 15)
@@ -321,14 +319,14 @@ test_that("plot with covariate pair panels generates ggplot", {
     verbose = FALSE
   )
   pl <- plot(qc)
-  if (inherits(pl, "gg")) {
-    expect_s3_class(pl, "gg")
-  } else {
-    expect_true(is.list(pl))
-    pair_names <- grep("^pair_", names(pl), value = TRUE)
-    expect_true(length(pair_names) >= 1L)
-    expect_s3_class(pl[[pair_names[1L]]], "gg")
-  }
+  pair_plot <- if (inherits(pl, "gg")) pl else pl[["pair_WT_AGE"]]
+  expect_s3_class(pair_plot, "gg")
+  # Verify the geom_line layer maps y to PREDICTED (not Y_VALUE)
+  layers <- pair_plot$layers
+  line_layers <- Filter(function(l) inherits(l$geom, "GeomLine"), layers)
+  expect_true(length(line_layers) >= 1L)
+  line_mapping <- line_layers[[1L]]$mapping
+  expect_true(grepl("PREDICTED", rlang::as_label(line_mapping$y)))
 })
 
 test_that("print includes covariate pair line when pairs specified", {
@@ -602,16 +600,17 @@ test_that("character categorical does not coerce X_VALUE to character", {
   expect_false(is.null(scat))
   # X_VALUE stays numeric even with mixed pair types
   expect_true(is.numeric(scat$X_VALUE))
-  # X_LEVEL is character (NA for continuous, group label for grouped)
-  expect_true(is.character(scat$X_LEVEL))
+  # X_LEVEL is factor (NA for continuous, group label for grouped)
   # Continuous pairs have numeric X_VALUE and NA X_LEVEL
   cont <- scat[scat$PAIR_TYPE == "continuous", ]
   expect_false(any(is.na(cont$X_VALUE)))
   expect_true(all(is.na(cont$X_LEVEL)))
-  # Grouped pairs have NA X_VALUE and character X_LEVEL
+  # Grouped pairs have NA X_VALUE and non-NA X_LEVEL
   grp <- scat[scat$PAIR_TYPE == "grouped", ]
   expect_true(all(is.na(grp$X_VALUE)))
   expect_false(any(is.na(grp$X_LEVEL)))
+  # X_LEVEL for grouped pairs preserves group labels
+  expect_true(all(as.character(grp$X_LEVEL) %in% c("M", "F")))
 })
 
 test_that("grouped pair bounds are on residual scale", {
@@ -636,27 +635,27 @@ test_that("grouped pair bounds are on residual scale", {
     iqr_multiplier  = 3,
     verbose = FALSE
   )
-  if (!is.null(qc$covariate_pair_outliers)) {
-    out <- qc$covariate_pair_outliers
-    # Bounds should be centered around zero (residual scale)
-    # not on the raw WT scale (which would be ~60-90)
-    expect_true(all(out$LOWER_BOUND < out$PREDICTED))
-    expect_true(all(out$UPPER_BOUND > -abs(out$PREDICTED)))
-    # Residual should exceed a bound
-    expect_true(all(out$RESIDUAL < out$LOWER_BOUND | out$RESIDUAL > out$UPPER_BOUND))
-  }
+  # Must have flagged the planted outlier
+  expect_false(is.null(qc$covariate_pair_outliers))
+  out <- qc$covariate_pair_outliers
+  # Bounds centered around zero (residual scale): LOWER_BOUND < 0, UPPER_BOUND > 0
+  expect_true(all(out$LOWER_BOUND < 0))
+  expect_true(all(out$UPPER_BOUND > 0))
+  # Every flagged row's residual must exceed a bound
+  expect_true(all(out$RESIDUAL < out$LOWER_BOUND | out$RESIDUAL > out$UPPER_BOUND))
 })
 
 test_that("grouped pair warns when group has fewer than 8 subjects", {
+  set.seed(300)
+  # Group A: 7 subjects (should be skipped), Group B: 15 subjects
   dat <- data.frame(
-    ID   = rep(1:20, each = 2),
-    TIME = rep(c(0, 1), 20),
-    DV   = rep(c(0, 50), 20),
-    EVID = rep(c(1L, 0L), 20),
-    MDV  = rep(c(1L, 0L), 20),
-    # Group A: 5 subjects, Group B: 15 subjects
-    GRP  = rep(c(rep("A", 5), rep("B", 15)), each = 2),
-    WT   = rep(c(rnorm(5, 80, 5), rnorm(15, 65, 5)), each = 2),
+    ID   = rep(1:22, each = 2),
+    TIME = rep(c(0, 1), 22),
+    DV   = rep(c(0, 50), 22),
+    EVID = rep(c(1L, 0L), 22),
+    MDV  = rep(c(1L, 0L), 22),
+    GRP  = rep(c(rep("A", 7), rep("B", 15)), each = 2),
+    WT   = rep(c(rnorm(7, 80, 5), rnorm(15, 65, 5)), each = 2),
     stringsAsFactors = FALSE
   )
   expect_warning(
@@ -668,25 +667,54 @@ test_that("grouped pair warns when group has fewer than 8 subjects", {
       iqr_multiplier  = 3,
       verbose = FALSE
     ),
-    "Only 5 subjects in group"
+    "Only 7 subjects in group"
   )
 })
 
-test_that("first non-missing value per subject used for pair extraction", {
-  # Subject 1 has WT = NA on dose row, populated on obs rows
+test_that("grouped pair checks group with exactly 8 subjects", {
+  set.seed(301)
+  # Group A: 8 subjects (should be checked), Group B: 15 subjects
+  dat <- data.frame(
+    ID   = rep(1:23, each = 2),
+    TIME = rep(c(0, 1), 23),
+    DV   = rep(c(0, 50), 23),
+    EVID = rep(c(1L, 0L), 23),
+    MDV  = rep(c(1L, 0L), 23),
+    GRP  = rep(c(rep("A", 8), rep("B", 15)), each = 2),
+    WT   = rep(c(rnorm(8, 80, 5), rnorm(15, 65, 5)), each = 2),
+    stringsAsFactors = FALSE
+  )
+  # Inject outlier in group A
+  dat$WT[dat$ID == 1L] <- 5
+  qc <- suppressMessages(assess_data_quality(
+    dat,
+    covariate_cols  = "WT",
+    categorical_cols = "GRP",
+    covariate_pairs = list(c("WT", "GRP")),
+    iqr_multiplier  = 3,
+    verbose = FALSE
+  ))
+  # Group A with 8 subjects should be checked (not warned/skipped)
+  expect_false(is.null(qc$covariate_pair_outliers))
+  expect_true(1L %in% qc$covariate_pair_outliers$ID)
+})
+
+test_that("per-pair extraction uses first row where both columns are present", {
+  # Subject 1: both NA on dose row, both present on obs row -> included
+  # Subject 2: AGE present on dose row, WT on obs row only -> included
+  #   (first row with both present is the obs row)
   dat <- data.frame(
     ID   = c(rep(1L, 3), rep(2L, 3)),
     TIME = rep(c(0, 1, 2), 2),
     DV   = rep(c(0, 10, 5), 2),
     EVID = rep(c(1L, 0L, 0L), 2),
     MDV  = rep(c(1L, 0L, 0L), 2),
-    AGE  = c(NA, 10, 10, 20, 20, 20),
-    WT   = c(NA, 30, 30, 70, 70, 70),
+    AGE  = c(NA, 10, 10, 20, NA, 20),
+    WT   = c(NA, 30, 30, NA, 70, 70),
     stringsAsFactors = FALSE
   )
-  # With old first-row logic, subject 1 would be dropped (WT=NA on dose row)
-  # With first non-missing, subject 1 should be included
-  # Need 15 subjects for min_subjects_pair, so add more
+  # Need 15 subjects for min_subjects_pair, add more
+  set.seed(42)
   extra <- data.frame(
     ID   = rep(3:20, each = 3),
     TIME = rep(c(0, 1, 2), 18),
@@ -703,6 +731,11 @@ test_that("first non-missing value per subject used for pair extraction", {
     covariate_pairs = list(c("WT", "AGE")),
     verbose = FALSE
   )
-  # Subject 1 should appear in scatter (not dropped)
+  # Both subjects included (not dropped despite NA on first row)
   expect_true(1L %in% qc$covariate_pair_scatter$ID)
+  expect_true(2L %in% qc$covariate_pair_scatter$ID)
+  # Subject 2: values should be from the same row (TIME=2 where both present)
+  s2 <- qc$covariate_pair_scatter[qc$covariate_pair_scatter$ID == 2L, ]
+  expect_equal(s2$Y_VALUE[1], 70)  # WT from TIME=2
+  expect_equal(s2$X_VALUE[1], 20)  # AGE from TIME=2
 })

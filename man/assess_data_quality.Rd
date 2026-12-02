@@ -61,15 +61,19 @@ the assay LOQ).  Set to your assay LLOQ.  Default `0` (no floor).}
 
 \item{covariate_pairs}{A list of length-2 character vectors specifying
 bivariate covariate pairs to check for outliers, e.g.
-\code{list(c("WT", "AGE"), c("HT", "AGE"))}.  For each pair, a robust
-loess smooth of Y ~ X is fitted across subjects, and those whose
-residual exceeds IQR-based bounds are flagged.  Pairs that mix a
-continuous and a categorical column (as declared in
+\code{list(c("WT", "AGE"), c("HT", "AGE"))}.  Each pair is interpreted
+as Y ~ X: a robust loess smooth of Y ~ X is fitted across subjects,
+and those whose residual exceeds IQR-based bounds are flagged.
+Pairs that mix a continuous and a categorical column (as declared in
 \code{categorical_cols}) use within-group IQR flagging instead.
 The string \code{"all"} auto-generates all pairwise combinations
 from \code{covariate_cols} and \code{categorical_cols} (excluding
-categorical-by-categorical; requires at least 2 columns total with
-at least one continuous).  \code{NULL} (default) skips this check.}
+categorical-by-categorical), with both Y ~ X and X ~ Y orderings
+for continuous pairs so outliers are detected regardless of
+regression direction.  Requires at least 2 columns total with at
+least one continuous.  For each pair, one row per subject is used:
+the first row where both columns are non-missing.
+\code{NULL} (default) skips this check.}
 
 \item{pair_method}{Character.  Method for bivariate covariate checks.
 Currently only \code{"loess"} (default) is implemented.
